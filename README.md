@@ -1,6 +1,6 @@
 # Comic converter
 
-Scans a folder of comics every night and converts the pages inside each `.cbz`
+Scans a folder of comics at start-up and then every night, and converts the pages inside each `.cbz`
 to WebP, replacing the file in place. `.cbr` files are ignored.
 
 ## Set up on OpenMediaVault
@@ -35,7 +35,8 @@ Over SSH, create a folder for them and download both:
 5. Try it for real on a **copy** of one series. Point `COMICS_PATH` at the copy,
    set `DRY_RUN=false`, run the same `once` command, and read the results in Komga.
 
-6. Restore `COMICS_PATH` and start the nightly schedule:
+6. Restore `COMICS_PATH` and start the container. It scans immediately, then
+   every night:
 
        docker compose up -d
 

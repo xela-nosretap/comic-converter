@@ -6,7 +6,7 @@ services:
     environment:
       TZ: ${TZ}
       DRY_RUN: ${DRY_RUN}
-      SCHEDULE: "02:00"        # daily time, an interval ("6h", "30m") or "once"
+      SCHEDULE: "02:00"        # also scans at start-up. Or an interval ("6h", "30m") or "once"
       QUALITY: 85              # WebP quality, 1-100
       WORKERS: 2               # pages converted at the same time
       MIN_SAVING_PERCENT: 5    # keep the original if it saves less than this

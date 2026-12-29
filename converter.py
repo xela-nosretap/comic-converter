@@ -5,7 +5,7 @@ Usage: converter.py [schedule]
        converter.py status
 
 `schedule` overrides the SCHEDULE variable: "once", an interval such as "6h"
-or "30m", or a daily time such as "02:00".
+or "30m", or a daily time such as "02:00". The first scan is always at start-up.
 """
 
 import errno
@@ -530,17 +530,17 @@ def main(args):
 
     database = Database(config.data / "processed.db")
     while True:
-        if kind == "daily":
-            run_at = next_daily_run(datetime.now(), *value)
-            log.info("Next scan at %s", run_at.strftime("%Y-%m-%d %H:%M"))
-            while (wait := (run_at - datetime.now()).total_seconds()) > 0:
-                time.sleep(min(wait, 60))  # short sleeps cope with clock changes
-        ok = scan(config, database)
+        ok = scan(config, database)  # the first scan is always at start-up
         if kind == "once":
             return 0 if ok else 1
         if kind == "every":
             log.info("Next scan in %s", config.schedule)
             time.sleep(value)
+        else:
+            run_at = next_daily_run(datetime.now(), *value)
+            log.info("Next scan at %s", run_at.strftime("%Y-%m-%d %H:%M"))
+            while (wait := (run_at - datetime.now()).total_seconds()) > 0:
+                time.sleep(min(wait, 60))  # short sleeps cope with clock changes
 
 
 if __name__ == "__main__":

@@ -46,7 +46,8 @@ Over SSH, create a folder for them and download both:
     docker compose run --rm comic-converter status      # totals and failures
     docker compose pull && docker compose up -d         # update
 
-The log is also in `data/converter.log`. The list of processed files is the
+Logs are also saved in `data/logs`, one file per day, such as `2026-12-29.log`.
+Set `LOG_KEEP_DAYS` in `compose.yaml` to delete old ones automatically. The list of processed files is the
 SQLite database `data/processed.db`.
 
 Backups are kept forever by default. To delete them automatically, set
@@ -81,5 +82,10 @@ Changing `QUALITY` never re-encodes comics that are already converted.
 
 Every push to `main` runs the tests, converts a sample comic in the container,
 then publishes `ghcr.io/xela-nosretap/comic-converter:latest` for amd64 and arm64.
+
+Each published build gets a number, `yyyy.mm.dd.n`, where `n` restarts at 1 each
+day (UK time). It appears on every log line and in the `status` output. It is also
+a git tag and an image tag, so you can go back to an earlier build by adding, for
+example, `IMAGE=ghcr.io/xela-nosretap/comic-converter:2026.12.29.1` to `.env`.
 
     pip install -r requirements.txt pytest && pytest

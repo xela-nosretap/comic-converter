@@ -12,7 +12,6 @@ import errno
 import fcntl
 import io
 import logging
-import logging.handlers
 import os
 import re
 import shutil
@@ -26,12 +25,15 @@ import zipfile
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PIL import Image, ImageCms, ImageOps
 
 log = logging.getLogger("comic-converter")
+
+# Set by the GitHub build, for example 2026.12.29.1
+BUILD_NUMBER = os.environ.get("BUILD_NUMBER") or "dev"
 
 PAGE_EXTENSIONS = {".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".tif", ".tiff"}
 SOURCE_FORMATS = {"JPEG", "PNG", "GIF", "BMP", "TIFF"}
@@ -84,6 +86,7 @@ class Config:
     min_age: int = 10
     backup: bool = True
     backup_keep_days: int = 0
+    log_keep_days: int = 0
     dry_run: bool = True
 
     @classmethod
@@ -99,8 +102,13 @@ class Config:
             min_age=env_int("MIN_AGE_MINUTES", 10, 0, 100000),
             backup=env_bool("BACKUP", True),
             backup_keep_days=env_int("BACKUP_KEEP_DAYS", 0, 0, 36500),
+            log_keep_days=env_int("LOG_KEEP_DAYS", 0, 0, 36500),
             dry_run=env_bool("DRY_RUN", True),
         )
+
+    @property
+    def log_dir(self):
+        return self.data / "logs"
 
     @property
     def settings_key(self):
@@ -530,12 +538,66 @@ def scan(config, database):
 
 
 def show_status(database):
+    print(f"Build {BUILD_NUMBER}")
     for row in database.db.execute(
             "SELECT status, COUNT(*) n, SUM(size_before - size_after) saved "
             "FROM files GROUP BY status ORDER BY status"):
         print(f"{row['status']:<10} {row['n']:>6} files  {megabytes(row['saved']):>12} saved")
     for row in database.db.execute("SELECT * FROM files WHERE status = 'failed' ORDER BY path"):
         print(f"FAILED {row['path']}: {row['note']}")
+
+
+# ---------------------------------------------------------------- logs
+
+
+class DailyLogHandler(logging.FileHandler):
+    """Write each day's messages to its own file, such as 2026-12-29.log."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.day = date.today()
+        super().__init__(folder / f"{self.day}.log", encoding="utf-8")
+
+    def emit(self, record):
+        try:
+            day = date.fromtimestamp(record.created)
+            if day != self.day:
+                self.day = day
+                self.baseFilename = os.path.abspath(self.folder / f"{day}.log")
+                if self.stream:
+                    self.stream.close()
+                    self.stream = None  # reopened under the new name below
+            super().emit(record)
+        except OSError:  # a full disk must not stop the converter
+            self.handleError(record)
+
+
+def set_up_logging(folder):
+    folder.mkdir(exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=[logging.StreamHandler(sys.stdout), DailyLogHandler(folder)],
+        format=f"%(asctime)s [{BUILD_NUMBER}] %(levelname)s %(message)s")
+    logging.getLogger("PIL").setLevel(logging.WARNING)
+
+
+def delete_old_logs(config, today=None):
+    """Delete daily logs more than LOG_KEEP_DAYS old, going by their file name."""
+    if not config.log_keep_days:
+        return
+    cutoff = (today or date.today()) - timedelta(days=config.log_keep_days)
+    count = 0
+    for path in config.log_dir.glob("*.log"):
+        try:
+            if date.fromisoformat(path.stem) < cutoff:
+                path.unlink()
+                count += 1
+        except ValueError:  # not one of our logs
+            continue
+        except OSError as exc:
+            log.warning("Cannot delete old log %s: %s", path, exc)
+    if count:
+        log.info("Deleted %d log(s) older than %d days", count, config.log_keep_days)
 
 
 # ---------------------------------------------------------------- start-up
@@ -559,17 +621,6 @@ def check_folders(config):
             sys.exit("The backup folder must be outside the comics folder.")
 
 
-def set_up_logging(data):
-    handlers = [
-        logging.StreamHandler(sys.stdout),
-        logging.handlers.RotatingFileHandler(
-            data / "converter.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8"),
-    ]
-    logging.basicConfig(level=logging.INFO, handlers=handlers,
-                        format="%(asctime)s %(levelname)s %(message)s")
-    logging.getLogger("PIL").setLevel(logging.WARNING)
-
-
 def main(args):
     config = Config.from_env()
     if args == ["status"]:
@@ -579,7 +630,7 @@ def main(args):
         config.schedule = args[0]
     kind, value = parse_schedule(config.schedule)
     check_folders(config)
-    set_up_logging(config.data)
+    set_up_logging(config.log_dir)
 
     lock = open(config.data / "lock", "w")
     try:
@@ -594,6 +645,7 @@ def main(args):
 
     database = Database(config.data / "processed.db")
     while True:
+        delete_old_logs(config)
         delete_old_backups(config, database)  # first, to make room for new ones
         ok = scan(config, database)  # the first scan is always at start-up
         if kind == "once":

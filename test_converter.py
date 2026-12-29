@@ -1,10 +1,11 @@
 import errno
 import io
+import logging
 import os
 import random
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -298,6 +299,31 @@ def test_grey_and_cmyk_profiles_are_applied():
         webp, _, reason = convert_page(picture(mode=mode, icc_profile=icc), 85)
         assert webp, reason
         assert "icc_profile" not in Image.open(io.BytesIO(webp)).info
+
+
+def test_each_day_gets_its_own_log(tmp_path):
+    handler = converter.DailyLogHandler(tmp_path)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    for day, text in ((30, "one"), (30, "two"), (31, "three")):
+        record = logging.LogRecord("x", logging.INFO, "", 0, text, None, None)
+        record.created = datetime(2026, 12, day, 23, 59).timestamp()
+        handler.emit(record)
+    handler.close()
+    assert (tmp_path / "2026-12-30.log").read_text() == "one\ntwo\n"
+    assert (tmp_path / "2026-12-31.log").read_text() == "three\n"
+
+
+def test_old_logs_are_deleted(env):
+    config, _ = env
+    config.log_dir.mkdir()
+    for name in ("2026-12-28", "2026-12-29", "2027-01-05", "notes"):
+        (config.log_dir / f"{name}.log").touch()
+    today = date(2027, 1, 5)
+    converter.delete_old_logs(config, today)  # off by default
+    assert len(os.listdir(config.log_dir)) == 4
+    config.log_keep_days = 7
+    converter.delete_old_logs(config, today)
+    assert sorted(os.listdir(config.log_dir)) == ["2026-12-29.log", "2027-01-05.log", "notes.log"]
 
 
 def test_schedule():

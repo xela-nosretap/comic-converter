@@ -1,0 +1,77 @@
+# Comic converter
+
+Scans a folder of comics every night and converts the pages inside each `.cbz`
+to WebP, replacing the file in place. `.cbr` files are ignored.
+
+## Set up on OpenMediaVault
+
+GitHub builds the image, so the server only needs `compose.yaml` and `.env`.
+Over SSH, create a folder for them and download both:
+
+    mkdir comic-converter && cd comic-converter
+    wget https://raw.githubusercontent.com/xela-nosretap/comic-converter/main/compose.yaml
+    wget -O .env https://raw.githubusercontent.com/xela-nosretap/comic-converter/main/.env.example
+
+1. Find the real path of the folder Komga reads, and who owns it:
+
+       stat -c '%u:%g' /srv/dev-disk-by-uuid-XXXX/comics
+
+2. Edit the paths, `PUID` and `PGID`:
+
+       nano .env
+
+3. Create the data and backup folders with the same owner, for example:
+
+       sudo install -d -o 1000 -g 100 data /srv/dev-disk-by-uuid-XXXX/comics-originals
+
+   The backup folder must be outside every Komga library, or Komga will list
+   each comic twice.
+
+4. Do a dry run now. It reports the savings and changes nothing:
+
+       docker compose pull
+       docker compose run --rm comic-converter once
+
+5. Try it for real on a **copy** of one series. Point `COMICS_PATH` at the copy,
+   set `DRY_RUN=false`, run the same `once` command, and read the results in Komga.
+
+6. Restore `COMICS_PATH` and start the nightly schedule:
+
+       docker compose up -d
+
+## Everyday use
+
+    docker compose logs -f                              # follow progress
+    docker compose run --rm comic-converter status      # totals and failures
+    docker compose pull && docker compose up -d         # update
+
+The log is also in `data/converter.log`. The list of processed files is the
+SQLite database `data/processed.db`.
+
+Backups are never deleted automatically. Once you are happy with the results,
+delete them yourself and, if you like, set `BACKUP: "false"` in `compose.yaml`.
+
+## Komga
+
+Komga notices a replaced comic by its new modified time, then analyses it again
+on its next library scan. Until then, opening that comic may show errors, so
+schedule Komga's scan for after the converter. Reading progress is kept, because
+the number of pages stays the same.
+
+## What it leaves alone
+
+- Comics that would shrink by less than `MIN_SAVING_PERCENT`.
+- Pages that are already WebP, animated, damaged, over 16,383 pixels on a side,
+  in an unusual colour mode, or that would be larger as WebP.
+- Damaged archives and RAR files named `.cbz`. These are logged as failed, tried
+  up to three times, and tried again if the file or settings change.
+- Hidden files and folders, and symbolic links.
+
+Changing `QUALITY` never re-encodes comics that are already converted.
+
+## Development
+
+Every push to `main` runs the tests, converts a sample comic in the container,
+then publishes `ghcr.io/xela-nosretap/comic-converter:latest` for amd64 and arm64.
+
+    pip install -r requirements.txt pytest && pytest

@@ -1,0 +1,102 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: pip install -r requirements.txt pytest
+      - run: pytest -q
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build for testing
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: comic-converter:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Convert a sample comic using the compose file
+        run: |
+          mkdir -p t/comics/Series t/backup t/data
+          python3 - <<'PY'
+          import zipfile
+          # An uncompressed bitmap needs no imaging library to create.
+          import struct
+          w, h = 400, 600
+          pixels = b"\x30\x90\xc0" * (w * h)
+          bmp = (b"BM" + struct.pack("<IHHI", 54 + len(pixels), 0, 0, 54)
+                 + struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(pixels), 0, 0, 0, 0) + pixels)
+          with zipfile.ZipFile("t/comics/Series/One.cbz", "w") as z:
+              z.writestr("001.bmp", bmp)
+          PY
+          cp t/comics/Series/One.cbz t/original.cbz
+          sudo chown -R 1000:100 t/comics t/backup t/data
+          cat > t/test.env <<ENV
+          IMAGE=comic-converter:test
+          COMICS_PATH=$PWD/t/comics
+          BACKUP_PATH=$PWD/t/backup
+          DATA_PATH=$PWD/t/data
+          PUID=1000
+          PGID=100
+          TZ=Europe/London
+          DRY_RUN=false
+          ENV
+          run() { docker compose --env-file t/test.env run --rm --pull never -e MIN_AGE_MINUTES=0 comic-converter "$@"; }
+          run once
+          run status
+          unzip -l t/comics/Series/One.cbz | grep 001.webp
+          cmp t/original.cbz t/backup/Series/One.cbz
+          test "$(stat -c %u:%g t/comics/Series/One.cbz)" = 1000:100
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha
+
+      - name: Build and publish
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

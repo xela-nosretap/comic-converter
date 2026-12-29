@@ -1,0 +1,20 @@
+services:
+  comic-converter:
+    image: ${IMAGE:-ghcr.io/xela-nosretap/comic-converter:latest}
+    container_name: comic-converter
+    user: "${PUID}:${PGID}"
+    environment:
+      TZ: ${TZ}
+      DRY_RUN: ${DRY_RUN}
+      SCHEDULE: "02:00"        # daily time, an interval ("6h", "30m") or "once"
+      QUALITY: 85              # WebP quality, 1-100
+      WORKERS: 2               # pages converted at the same time
+      MIN_SAVING_PERCENT: 5    # keep the original if it saves less than this
+      MIN_AGE_MINUTES: 10      # leave files alone that may still be copying
+      BACKUP: "true"           # copy each original to /backup before replacing it
+    volumes:
+      - ${COMICS_PATH}:/comics
+      - ${BACKUP_PATH}:/backup
+      - ${DATA_PATH}:/data
+    cpu_shares: 256            # give way to other containers when the CPU is busy
+    restart: unless-stopped

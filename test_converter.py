@@ -1,0 +1,261 @@
+import errno
+import io
+import os
+import random
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageCms
+
+import converter
+from converter import Config, Database, convert_page, scan
+
+
+def picture(fmt="JPEG", mode="RGB", size=(300, 400), **options):
+    # Smooth but detailed enough for WebP to beat a high-quality JPEG.
+    noise = Image.frombytes("L", (30, 40), random.Random(1).randbytes(1200))
+    out = io.BytesIO()
+    if fmt == "JPEG":
+        options.setdefault("quality", 97)
+    noise.resize(size, Image.BICUBIC).convert(mode).save(out, fmt, **options)
+    return out.getvalue()
+
+
+def make_cbz(path, entries, comment=b""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in entries:
+            archive.writestr(name, data)
+        archive.comment = comment
+    os.utime(path, (1_600_000_000, 1_600_000_000))
+
+
+def names(path):
+    with zipfile.ZipFile(path) as archive:
+        return archive.namelist()
+
+
+@pytest.fixture
+def env(tmp_path):
+    config = Config(tmp_path / "comics", tmp_path / "data", tmp_path / "backup",
+                    min_age=0, dry_run=False)
+    for folder in (config.comics, config.data, config.backup_dir):
+        folder.mkdir()
+    return config, Database(config.data / "processed.db")
+
+
+def test_converts_in_place_and_keeps_everything_else(env):
+    config, db = env
+    comic = config.comics / "Series" / "One.CBZ"
+    webp = picture("WEBP")
+    entries = [("ch1/001.jpg", picture()), ("ch1/002.PNG", picture("PNG")),
+               ("ch2/001.jpeg", picture()), ("ch2/002.webp", webp),
+               ("ch2/003.jxl", b"unknown page"), ("ComicInfo.xml", b"<ComicInfo/>")]
+    make_cbz(comic, entries, b"a comment")
+    os.chmod(comic, 0o664)
+    original, old = comic.read_bytes(), comic.stat()
+
+    assert scan(config, db)
+
+    assert names(comic) == ["ch1/001.webp", "ch1/002.webp", "ch2/001.webp",
+                            "ch2/002.webp", "ch2/003.jxl", "ComicInfo.xml"]
+    with zipfile.ZipFile(comic) as archive:
+        assert archive.comment == b"a comment"
+        assert archive.read("ch2/002.webp") == webp
+        assert archive.read("ch2/003.jxl") == b"unknown page"
+        assert archive.read("ComicInfo.xml") == b"<ComicInfo/>"
+        with Image.open(archive.open("ch1/001.webp")) as page:
+            assert (page.format, page.size) == ("WEBP", (300, 400))
+    assert comic.stat().st_size < old.st_size
+    assert comic.stat().st_mtime > old.st_mtime  # Komga needs this
+    assert comic.stat().st_mode == old.st_mode
+    assert (config.backup_dir / "Series" / "One.CBZ").read_bytes() == original
+    assert os.listdir(comic.parent) == ["One.CBZ"]
+    assert db.get("Series/One.CBZ")["status"] == "converted"
+
+
+def test_second_scan_and_lost_database_do_nothing(env):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture())])
+    scan(config, db)
+    before = comic.stat()
+    config.quality = 40  # a new quality must not re-encode finished comics
+    scan(config, db)
+    scan(config, Database(config.data / "fresh.db"))
+    assert converter.same_file(comic.stat(), before)
+
+
+def test_ignores_cbr_hidden_and_links(env):
+    config, db = env
+    make_cbz(config.comics / "a" / "x.cbr", [("1.jpg", picture())])
+    make_cbz(config.comics / "a" / ".x.cbz", [("1.jpg", picture())])
+    make_cbz(config.comics / ".recycle" / "x.cbz", [("1.jpg", picture())])
+    (config.comics / "a" / "link.cbz").symlink_to(config.comics / "a" / "x.cbr")
+    before = (config.comics / "a" / "x.cbr").read_bytes()
+    scan(config, db)
+    assert db.db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+    assert (config.comics / "a" / "x.cbr").read_bytes() == before
+
+
+def test_dry_run_changes_nothing_then_real_run_converts(env):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture())])
+    before = comic.stat()
+    config.dry_run = True
+    os.chmod(comic.parent, 0o555)
+    try:
+        scan(config, db)
+    finally:
+        os.chmod(comic.parent, 0o755)
+    row = db.get("a/x.cbz")
+    assert row["status"] == "dry-run" and row["size_after"] < row["size_before"]
+    assert converter.same_file(comic.stat(), before)
+    assert not list(config.backup_dir.iterdir())
+    config.dry_run = False
+    scan(config, db)
+    assert db.get("a/x.cbz")["status"] == "converted"
+
+
+@pytest.mark.parametrize("content, note", [
+    (b"Rar!\x1a\x07\x00 rest", "RAR"), (b"garbage", "damaged zip")])
+def test_bad_archives_fail_three_times_then_stop(env, content, note):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    comic.parent.mkdir()
+    comic.write_bytes(content)
+    for _ in range(5):
+        scan(config, db)
+    row = db.get("a/x.cbz")
+    assert (row["status"], row["attempts"]) == ("failed", 3)
+    assert note in row["note"]
+    assert comic.read_bytes() == content
+
+
+def test_corrupt_entry_leaves_original(env):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture()), ("2.jpg", picture())])
+    data = bytearray(comic.read_bytes())
+    data[len(data) // 4] ^= 0xFF
+    comic.write_bytes(data)
+    scan(config, db)
+    assert db.get("a/x.cbz")["status"] == "failed"
+    assert comic.read_bytes() == data
+    assert os.listdir(comic.parent) == ["x.cbz"]
+
+
+def test_damaged_page_and_name_clash_are_kept(env):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture()), ("1.png", picture("PNG")), ("2.jpg", b"broken")])
+    scan(config, db)
+    assert names(comic) == ["1.webp", "1.png", "2.jpg"]
+    assert "name clash" in db.get("a/x.cbz")["note"]
+
+
+def test_small_saving_keeps_original(env):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture()), ("big.bin", os.urandom(5_000_000))])
+    before = comic.stat()
+    scan(config, db)
+    assert db.get("a/x.cbz")["status"] == "skipped"
+    assert converter.same_file(comic.stat(), before)
+
+
+def test_recent_files_wait(env):
+    config, db = env
+    config.min_age = 10
+    make_cbz(config.comics / "a" / "x.cbz", [("1.jpg", picture())])
+    scan(config, db)
+    assert db.get("a/x.cbz") is None
+
+
+@pytest.mark.parametrize("target", ["back_up", "verify_comic"])
+def test_failure_before_replacing_keeps_original(env, monkeypatch, target):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture())])
+    before = comic.read_bytes()
+
+    def fail(*_):
+        raise OSError(errno.ENOSPC, "disk full")
+    monkeypatch.setattr(converter, target, fail)
+    assert scan(config, db) is False
+    assert comic.read_bytes() == before
+    assert os.listdir(comic.parent) == ["x.cbz"]
+    assert db.get("a/x.cbz") is None  # retried once there is space
+
+
+def test_file_changed_midway_is_not_overwritten(env, monkeypatch):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture())])
+    monkeypatch.setattr(converter, "back_up", lambda *_: comic.write_bytes(b"new version"))
+    scan(config, db)
+    assert comic.read_bytes() == b"new version"
+
+
+def test_backup_never_overwrites_an_older_backup(env):
+    config, db = env
+    comic = config.comics / "a" / "x.cbz"
+    for quality in (97, 98):
+        make_cbz(comic, [("1.jpg", picture(quality=quality))])
+        scan(config, db)
+    assert len(list((config.backup_dir / "a").iterdir())) == 2
+
+
+def test_pages_stay_in_order_with_many_workers(env):
+    config, _ = env
+    comic = config.comics / "x.cbz"
+    make_cbz(comic, [(f"{i:03}.jpg", picture(size=(100 + i, 100))) for i in range(40)])
+    with ThreadPoolExecutor(8) as pool:
+        config.workers = 8
+        expected, _ = converter.build_comic(comic, config.data / "out", config, pool)
+    assert expected == {f"{i:03}.webp": (100 + i, 100) for i in range(40)}
+
+
+def test_page_details():
+    exif = Image.Exif()
+    exif[0x0112] = 6  # rotated 90 degrees
+    assert convert_page(picture(exif=exif), 85)[1] == (400, 300)
+    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    webp = convert_page(picture(icc_profile=srgb), 85)[0]
+    assert Image.open(io.BytesIO(webp)).info["icc_profile"] == srgb
+    for mode in ("L", "P", "RGBA", "LA"):
+        assert convert_page(picture("PNG", mode, compress_level=0), 85)[0], mode
+    line_art = io.BytesIO()
+    Image.new("1", (900, 900), 1).save(line_art, "PNG", compress_level=0)
+    assert convert_page(line_art.getvalue(), 85)[0]
+    assert "colour mode" in convert_page(picture(mode="CMYK"), 85)[2]
+    assert "too large" in convert_page(picture(size=(10, 16384)), 85)[2]
+    frames = [Image.new("RGB", (50, 50), c) for c in ("red", "blue")]
+    gif = io.BytesIO()
+    frames[0].save(gif, "GIF", save_all=True, append_images=frames[1:])
+    assert convert_page(gif.getvalue(), 85)[2] == "animated"
+
+
+@pytest.mark.skipif(not Path("/System/Library/ColorSync/Profiles").exists(), reason="macOS only")
+def test_grey_and_cmyk_profiles_are_applied():
+    profiles = Path("/System/Library/ColorSync/Profiles")
+    for mode, name in (("L", "Generic Gray Profile.icc"), ("CMYK", "Generic CMYK Profile.icc")):
+        icc = (profiles / name).read_bytes()
+        webp, _, reason = convert_page(picture(mode=mode, icc_profile=icc), 85)
+        assert webp, reason
+        assert "icc_profile" not in Image.open(io.BytesIO(webp)).info
+
+
+def test_schedule():
+    assert converter.parse_schedule("6h") == ("every", 21600)
+    assert converter.parse_schedule("02:00") == ("daily", (2, 0))
+    for bad in ("", "0h", "25:00", "daily"):
+        with pytest.raises(SystemExit):
+            converter.parse_schedule(bad)
+    now = datetime(2026, 12, 31, 2, 0)
+    assert converter.next_daily_run(now, 2, 0) == datetime(2027, 1, 1, 2, 0)
+    assert converter.next_daily_run(now, 3, 0) == datetime(2026, 12, 31, 3, 0)

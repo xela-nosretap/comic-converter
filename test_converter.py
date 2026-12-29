@@ -210,6 +210,56 @@ def test_backup_never_overwrites_an_older_backup(env):
     assert len(list((config.backup_dir / "a").iterdir())) == 2
 
 
+def age_backups(db, days):
+    db.db.execute("UPDATE backups SET created_at = created_at - ?", (days * 86400,))
+
+
+def test_old_backups_are_deleted(env):
+    config, db = env
+    make_cbz(config.comics / "a" / "old.cbz", [("1.jpg", picture())])
+    scan(config, db)
+    age_backups(db, 31)
+    make_cbz(config.comics / "b" / "new.cbz", [("1.jpg", picture())])
+    scan(config, db)
+    old, new = config.backup_dir / "a" / "old.cbz", config.backup_dir / "b" / "new.cbz"
+    assert new.stat().st_mtime == 1_600_000_000  # looks years old, but is a new backup
+
+    converter.delete_old_backups(config, db)  # off by default
+    config.backup_keep_days, config.dry_run = 30, True
+    converter.delete_old_backups(config, db)
+    assert old.exists()
+
+    config.dry_run = False
+    converter.delete_old_backups(config, db)
+    assert not old.parent.exists() and new.exists()
+    assert (config.comics / "a" / "old.cbz").exists()
+
+
+def test_only_our_own_backups_are_deleted(env):
+    config, db = env
+    config.backup_keep_days = 30
+    make_cbz(config.backup_dir / "a" / "mine.cbz", [("1.jpg", picture())])
+    for name in ("x", "changed"):
+        make_cbz(config.comics / "a" / f"{name}.cbz", [("1.jpg", picture())])
+    scan(config, db)
+    (config.backup_dir / "a" / "changed.cbz").write_bytes(b"something else")
+    age_backups(db, 31)
+    converter.delete_old_backups(config, db)
+    assert sorted(os.listdir(config.backup_dir / "a")) == ["changed.cbz", "mine.cbz"]
+
+
+def test_backups_from_before_the_upgrade_are_included(env):
+    config, db = env
+    config.backup_keep_days = 30
+    make_cbz(config.comics / "a" / "x.cbz", [("1.jpg", picture())])
+    scan(config, db)
+    db.db.execute("DROP TABLE backups")
+    db.db.execute("UPDATE files SET processed_at = '2026-01-01T02:00:00'")
+    db.db.commit()
+    converter.delete_old_backups(config, Database(config.data / "processed.db"))
+    assert not (config.backup_dir / "a").exists()
+
+
 def test_pages_stay_in_order_with_many_workers(env):
     config, _ = env
     comic = config.comics / "x.cbz"

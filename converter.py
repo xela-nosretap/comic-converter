@@ -83,6 +83,7 @@ class Config:
     min_saving: int = 5
     min_age: int = 10
     backup: bool = True
+    backup_keep_days: int = 0
     dry_run: bool = True
 
     @classmethod
@@ -97,6 +98,7 @@ class Config:
             min_saving=env_int("MIN_SAVING_PERCENT", 5, 0, 99),
             min_age=env_int("MIN_AGE_MINUTES", 10, 0, 100000),
             backup=env_bool("BACKUP", True),
+            backup_keep_days=env_int("BACKUP_KEEP_DAYS", 0, 0, 36500),
             dry_run=env_bool("DRY_RUN", True),
         )
 
@@ -148,6 +150,34 @@ class Database:
                 note TEXT NOT NULL,
                 processed_at TEXT NOT NULL)"""
         )
+        self.create_backups_table()
+        self.db.commit()
+
+    def create_backups_table(self):
+        """Backups keep the comic's old modified time, so their age is stored here."""
+        self.db.execute("BEGIN IMMEDIATE")
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'backups'").fetchone():
+            return
+        self.db.execute(
+            "CREATE TABLE backups (path BLOB PRIMARY KEY, size INTEGER NOT NULL, "
+            "created_at REAL NOT NULL)")
+        # Include backups made before this table existed.
+        for row in self.db.execute("SELECT * FROM files WHERE status = 'converted'").fetchall():
+            created = datetime.fromisoformat(row["processed_at"]).timestamp()
+            self.db.execute("INSERT INTO backups VALUES (?,?,?)",
+                            (row["path"].encode(), row["size_before"], created))
+
+    def add_backup(self, relative_path, size):
+        self.db.execute("INSERT OR REPLACE INTO backups VALUES (?,?,?)",
+                        (os.fsencode(relative_path), size, time.time()))
+        self.db.commit()
+
+    def backups_before(self, cutoff):
+        return self.db.execute(
+            "SELECT * FROM backups WHERE created_at < ? ORDER BY path", (cutoff,)).fetchall()
+
+    def forget_backup(self, row):
+        self.db.execute("DELETE FROM backups WHERE path = ?", (row["path"],))
         self.db.commit()
 
     def get(self, name):
@@ -326,7 +356,7 @@ def fsync_path(path):
         os.close(fd)
 
 
-def back_up(source, config):
+def back_up(source, config, database):
     target = config.backup_dir / source.relative_to(config.comics)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():  # an earlier version of this comic; keep both
@@ -340,13 +370,47 @@ def back_up(source, config):
         fsync_path(target.parent)
     finally:
         partial.unlink(missing_ok=True)
+    database.add_backup(target.relative_to(config.backup_dir), target.stat().st_size)
+
+
+def delete_old_backups(config, database):
+    """Delete backups made more than BACKUP_KEEP_DAYS ago, and nothing else."""
+    if not config.backup_keep_days or config.dry_run:
+        return
+    count = freed = 0
+    for row in database.backups_before(time.time() - config.backup_keep_days * 86400):
+        path = config.backup_dir / os.fsdecode(row["path"])
+        try:
+            # A different size means it is no longer the file we put there. A
+            # missing file stays on record, as the disk may just be unmounted.
+            if path.is_symlink() or path.stat().st_size != row["size"]:
+                continue
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            log.warning("Cannot delete old backup %s: %s", printable(path), exc)
+            continue
+        database.forget_backup(row)
+        count += 1
+        freed += row["size"]
+        for folder in path.parents:
+            if folder == config.backup_dir:
+                break
+            try:
+                folder.rmdir()
+            except OSError:  # not empty
+                break
+    if count:
+        log.info("Deleted %d backup(s) older than %d days, freeing %s",
+                 count, config.backup_keep_days, megabytes(freed))
 
 
 def same_file(a, b):
     return (a.st_ino, a.st_size, a.st_mtime_ns) == (b.st_ino, b.st_size, b.st_mtime_ns)
 
 
-def process_comic(path, stat, config, pool):
+def process_comic(path, stat, config, pool, database):
     """Convert one comic. Returns (status, size_after, note)."""
     # A dry run never writes to the comics folder, so it can be mounted read-only.
     temp_dir = config.data if config.dry_run else path.parent
@@ -374,7 +438,7 @@ def process_comic(path, stat, config, pool):
             pass  # only root can keep another user's ownership
         fsync_path(temp)
         if config.backup:
-            back_up(path, config)
+            back_up(path, config, database)
         if not same_file(path.stat(), stat):
             raise ConversionError("file changed during conversion")
         # The modified time is deliberately new: Komga uses it to spot changes.
@@ -435,7 +499,7 @@ def scan(config, database):
 
             attempts, now_on_disk = 1, stat
             try:
-                status, size_after, note = process_comic(path, stat, config, pool)
+                status, size_after, note = process_comic(path, stat, config, pool, database)
                 if status == "converted":
                     now_on_disk = path.stat()
             except Exception as exc:  # one bad comic must not stop the rest
@@ -530,6 +594,7 @@ def main(args):
 
     database = Database(config.data / "processed.db")
     while True:
+        delete_old_backups(config, database)  # first, to make room for new ones
         ok = scan(config, database)  # the first scan is always at start-up
         if kind == "once":
             return 0 if ok else 1

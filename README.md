@@ -49,8 +49,15 @@ Over SSH, create a folder for them and download both:
 The log is also in `data/converter.log`. The list of processed files is the
 SQLite database `data/processed.db`.
 
-Backups are never deleted automatically. Once you are happy with the results,
-delete them yourself and, if you like, set `BACKUP: "false"` in `compose.yaml`.
+Backups are kept forever by default. To delete them automatically, set
+`BACKUP_KEEP_DAYS` in `compose.yaml`. For example, `30` deletes each backup 30
+days after it was made. This happens just before each scan, never in a dry run,
+and only affects backups the converter made itself. Deletion is permanent.
+
+If you delete `data/processed.db`, the converter no longer knows which existing
+backups are its own, so you will have to delete those by hand.
+
+To stop making backups altogether, set `BACKUP: "false"`.
 
 ## Komga
 

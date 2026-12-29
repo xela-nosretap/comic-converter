@@ -12,6 +12,7 @@ services:
       MIN_SAVING_PERCENT: 5    # keep the original if it saves less than this
       MIN_AGE_MINUTES: 10      # leave files alone that may still be copying
       BACKUP: "true"           # copy each original to /backup before replacing it
+      BACKUP_KEEP_DAYS: 0      # delete backups this many days after they were made, 0 = never
     volumes:
       - ${COMICS_PATH}:/comics
       - ${BACKUP_PATH}:/backup

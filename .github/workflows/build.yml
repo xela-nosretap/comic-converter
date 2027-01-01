@@ -88,7 +88,7 @@ jobs:
           run once
           run status
           unzip -l t/comics/Series/One.cbz | grep 001.webp
-          cmp t/original.cbz t/backup/Series/One.cbz
+          sudo -u "#1000" cat t/backup/Series/One.cbz | cmp t/original.cbz -
           test "$(stat -c %u:%g t/comics/Series/One.cbz)" = 1000:100
           grep -F "[${{ steps.build.outputs.number }}] INFO converted" t/data/logs/*.log
 

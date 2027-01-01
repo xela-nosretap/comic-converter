@@ -84,7 +84,7 @@ jobs:
           TZ=Europe/London
           DRY_RUN=false
           ENV
-          run() { docker compose --env-file t/test.env run --rm --pull never -e MIN_AGE_MINUTES=0 comic-converter "$@"; }
+          run() { docker compose --env-file t/test.env run --rm --pull never -e MIN_AGE_MINUTES=0 -e MIN_FREE_SPACE_GB=0 comic-converter "$@"; }
           run once
           run status
           unzip -l t/comics/Series/One.cbz | grep 001.webp

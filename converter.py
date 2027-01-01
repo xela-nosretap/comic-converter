@@ -9,6 +9,10 @@ or "30m", or a daily time such as "02:00". The first scan is always at start-up.
 """
 
 import errno
+import hashlib
+import secrets
+import stat as statmod
+from contextlib import ExitStack, contextmanager
 import fcntl
 import io
 import logging
@@ -41,6 +45,7 @@ STORED_EXTENSIONS = PAGE_EXTENSIONS | {".webp", ".avif", ".jxl"}
 WEBP_MAX_SIDE = 16383
 MAX_ATTEMPTS = 3
 TEMP_PREFIX = ".comic-converter-"
+MARKERS = {".comic-converter-data", ".comic-converter-backup"}
 # These mean the whole disk has a problem, not one comic, so stop the scan.
 FATAL_ERRNOS = {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.ESTALE}
 
@@ -88,6 +93,11 @@ class Config:
     backup_keep_days: int = 0
     log_keep_days: int = 0
     dry_run: bool = True
+    max_page_size_mb: int = 100
+    max_image_pixels: int = 80_000_000
+    max_archive_size_mb: int = 2048
+    max_archive_entries: int = 5000
+    min_free_space_gb: int = 10
 
     @classmethod
     def from_env(cls):
@@ -103,6 +113,11 @@ class Config:
             backup=env_bool("BACKUP", True),
             backup_keep_days=env_int("BACKUP_KEEP_DAYS", 0, 0, 36500),
             log_keep_days=env_int("LOG_KEEP_DAYS", 0, 0, 36500),
+            max_page_size_mb=env_int("MAX_PAGE_SIZE_MB", 100, 1, 4096),
+            max_image_pixels=env_int("MAX_IMAGE_PIXELS", 80_000_000, 1, 178_956_970),
+            max_archive_size_mb=env_int("MAX_ARCHIVE_SIZE_MB", 2048, 1, 100000),
+            max_archive_entries=env_int("MAX_ARCHIVE_ENTRIES", 5000, 1, 100000),
+            min_free_space_gb=env_int("MIN_FREE_SPACE_GB", 10, 0, 100000),
             dry_run=env_bool("DRY_RUN", True),
         )
 
@@ -164,25 +179,21 @@ class Database:
     def create_backups_table(self):
         """Backups keep the comic's old modified time, so their age is stored here."""
         self.db.execute("BEGIN IMMEDIATE")
-        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'backups'").fetchone():
-            return
         self.db.execute(
-            "CREATE TABLE backups (path BLOB PRIMARY KEY, size INTEGER NOT NULL, "
-            "created_at REAL NOT NULL)")
-        # Include backups made before this table existed.
-        for row in self.db.execute("SELECT * FROM files WHERE status = 'converted'").fetchall():
-            created = datetime.fromisoformat(row["processed_at"]).timestamp()
-            self.db.execute("INSERT INTO backups VALUES (?,?,?)",
-                            (row["path"].encode(), row["size_before"], created))
+            "CREATE TABLE IF NOT EXISTS backups (path BLOB PRIMARY KEY, size INTEGER NOT NULL, "
+            "created_at REAL NOT NULL, sha256 TEXT)")
+        # Never infer ownership from old conversion records or trust a file retroactively.
+        if "sha256" not in {r["name"] for r in self.db.execute("PRAGMA table_info(backups)")}:
+            self.db.execute("ALTER TABLE backups ADD COLUMN sha256 TEXT")
 
-    def add_backup(self, relative_path, size):
-        self.db.execute("INSERT OR REPLACE INTO backups VALUES (?,?,?)",
-                        (os.fsencode(relative_path), size, time.time()))
+    def add_backup(self, relative_path, size, digest):
+        self.db.execute("INSERT OR REPLACE INTO backups VALUES (?,?,?,?)",
+                        (os.fsencode(relative_path), size, time.time(), digest))
         self.db.commit()
 
     def backups_before(self, cutoff):
         return self.db.execute(
-            "SELECT * FROM backups WHERE created_at < ? ORDER BY path", (cutoff,)).fetchall()
+            "SELECT * FROM backups WHERE sha256 IS NOT NULL AND created_at < ? ORDER BY path", (cutoff,)).fetchall()
 
     def forget_backup(self, row):
         self.db.execute("DELETE FROM backups WHERE path = ?", (row["path"],))
@@ -229,6 +240,8 @@ def normalise_colour(image):
         image = ImageCms.profileToProfile(
             image, source, ImageCms.createProfile("sRGB"), outputMode="RGB")
         return image, None
+    if image.mode == "RGB" and "transparency" in image.info:
+        return image.convert("RGBA"), icc
     if image.mode in {"RGB", "RGBA"}:
         return image, icc
     if image.mode in {"1", "L", "P", "LA", "PA"}:
@@ -237,7 +250,7 @@ def normalise_colour(image):
     return None  # CMYK without a profile, 16-bit and other rarities
 
 
-def convert_page(data, quality):
+def convert_page(data, quality, max_pixels=80_000_000):
     """Return (webp_bytes, size, None), or (None, None, reason) to keep the page."""
     try:
         with Image.open(io.BytesIO(data)) as image:
@@ -247,6 +260,8 @@ def convert_page(data, quality):
                 return None, None, "animated"
             if max(image.size) > WEBP_MAX_SIDE:
                 return None, None, "too large for WebP"
+            if image.width * image.height > max_pixels:
+                raise ConversionError("MAX_IMAGE_PIXELS exceeded")
             image.load()
             # Bake in EXIF rotation, because the EXIF data is not carried over.
             normalised = normalise_colour(ImageOps.exif_transpose(image))
@@ -255,7 +270,7 @@ def convert_page(data, quality):
             page, icc = normalised
             out = io.BytesIO()
             page.save(out, "WEBP", quality=quality, method=4, icc_profile=icc or b"")
-    except MemoryError:
+    except (MemoryError, ConversionError, Image.DecompressionBombError):
         raise
     except Exception as exc:  # Pillow raises many types for damaged images
         return None, None, f"unreadable image ({type(exc).__name__})"
@@ -286,12 +301,19 @@ def open_comic(path):
 def converted_pages(archive, entries, config, pool):
     """Yield (entry, data, result) in order, holding only a few pages in memory."""
     pending = deque()
+    queued_bytes = 0
     for info in entries:
+        while pending and queued_bytes + info.file_size > 128 * 1024**2:
+            old, data, future = pending.popleft()
+            queued_bytes -= len(data)
+            yield old, data, future and future.result()
         data = archive.read(info)
-        future = pool.submit(convert_page, data, config.quality) if is_page(info) else None
+        queued_bytes += len(data)
+        future = pool.submit(convert_page, data, config.quality, config.max_image_pixels) if is_page(info) else None
         pending.append((info, data, future))
         if len(pending) > config.workers * 2:
             info, data, future = pending.popleft()
+            queued_bytes -= len(data)
             yield info, data, future and future.result()
     while pending:
         info, data, future = pending.popleft()
@@ -308,6 +330,12 @@ def build_comic(source, target, config, pool):
     expected, kept = {}, Counter()
     with open_comic(source) as archive:
         entries = archive.infolist()
+        if len(entries) > config.max_archive_entries:
+            raise ConversionError("MAX_ARCHIVE_ENTRIES exceeded")
+        if any(i.file_size > config.max_page_size_mb * 1024**2 for i in entries):
+            raise ConversionError("MAX_PAGE_SIZE_MB exceeded")
+        if sum(i.file_size for i in entries) > config.max_archive_size_mb * 1024**2:
+            raise ConversionError("MAX_ARCHIVE_SIZE_MB exceeded")
         # Compare names without case so the result also works on Windows/macOS.
         taken = {info.filename.lower() for info in entries}
         if len(taken) != len(entries):
@@ -332,6 +360,7 @@ def build_comic(source, target, config, pool):
                 entry.external_attr = info.external_attr
                 stored = info.is_dir() or Path(name).suffix.lower() in STORED_EXTENSIONS
                 entry.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+                require_space(Path(target).parent, len(data), config)
                 output.writestr(entry, data)
                 expected[name] = size
             output.comment = archive.comment
@@ -364,51 +393,101 @@ def fsync_path(path):
         os.close(fd)
 
 
+def require_space(folder, needed, config):
+    if shutil.disk_usage(folder).free < needed + config.min_free_space_gb * 1024**3:
+        raise OSError(errno.ENOSPC, f"Insufficient free space in {folder}")
+
+
+@contextmanager
+def backup_parent(config, relative, create=False):
+    """Anchor every operation to open directories, refusing links at every level."""
+    if relative.is_absolute() or ".." in relative.parts or relative.suffix.lower() != ".cbz":
+        raise ValueError("Invalid backup path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = os.open(config.backup_dir, flags)
+        stack.callback(os.close, parent)
+        ancestors = []
+        for part in relative.parts[:-1]:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=parent)
+                    os.fsync(parent)
+                except FileExistsError:
+                    pass
+            ancestors.append((parent, part))
+            parent = os.open(part, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+            if any(os.path.samestat(os.fstat(parent), p.stat())
+                   for p in (config.comics, config.data)):
+                raise ValueError("Backup overlaps a managed folder")
+        yield parent, ancestors
+
+
 def back_up(source, config, database):
-    target = config.backup_dir / source.relative_to(config.comics)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():  # an earlier version of this comic; keep both
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        target = target.with_name(f"{target.stem}.{stamp}{target.suffix}")
-    partial = target.with_name(f"{TEMP_PREFIX}{os.getpid()}.tmp")
-    try:
-        shutil.copy2(source, partial)
-        fsync_path(partial)
-        os.replace(partial, target)
-        fsync_path(target.parent)
-    finally:
-        partial.unlink(missing_ok=True)
-    database.add_backup(target.relative_to(config.backup_dir), target.stat().st_size)
+    relative = source.relative_to(config.comics)
+    original = source.stat()
+    require_space(config.backup_dir, original.st_size, config)
+    with backup_parent(config, relative, create=True) as (parent, _):
+        partial = TEMP_PREFIX + secrets.token_hex(16) + ".tmp"
+        fd = os.open(partial, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "w+b") as out, source.open("rb") as src:
+                digest = hashlib.sha256()
+                while chunk := src.read(1024**2):
+                    digest.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.utime(out.fileno(), ns=(original.st_atime_ns, original.st_mtime_ns))
+                os.fsync(out.fileno())
+                out.seek(0)
+                if (os.fstat(out.fileno()).st_size != original.st_size or
+                        hashlib.file_digest(out, "sha256").digest() != digest.digest()):
+                    raise ConversionError("Backup verification failed")
+            # Publishing by hard link fails safely if the destination already exists.
+            try:
+                os.link(partial, relative.name, src_dir_fd=parent, dst_dir_fd=parent)
+            except FileExistsError:
+                relative = relative.with_stem(relative.stem + "." + secrets.token_hex(8))
+                os.link(partial, relative.name, src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            os.unlink(partial, dir_fd=parent)
+        os.fsync(parent)
+    database.add_backup(relative, original.st_size, digest.hexdigest())
 
 
 def delete_old_backups(config, database):
-    """Delete backups made more than BACKUP_KEEP_DAYS ago, and nothing else."""
     if not config.backup_keep_days or config.dry_run:
         return
     count = freed = 0
     for row in database.backups_before(time.time() - config.backup_keep_days * 86400):
-        path = config.backup_dir / os.fsdecode(row["path"])
+        relative = Path(os.fsdecode(row["path"]))
         try:
-            # A different size means it is no longer the file we put there. A
-            # missing file stays on record, as the disk may just be unmounted.
-            if path.is_symlink() or path.stat().st_size != row["size"]:
-                continue
-            path.unlink()
+            with backup_parent(config, relative) as (parent, ancestors):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(relative.name, flags, dir_fd=parent), "rb") as file:
+                    before = os.fstat(file.fileno())
+                    if (not statmod.S_ISREG(before.st_mode) or before.st_size != row["size"]
+                            or hashlib.file_digest(file, "sha256").hexdigest() != row["sha256"]
+                            or not same_file(before, os.stat(relative.name, dir_fd=parent,
+                                                           follow_symlinks=False))):
+                        log.warning("Keeping changed backup %s", printable(relative))
+                        continue
+                    os.unlink(relative.name, dir_fd=parent)
+                for folder, part in reversed(ancestors):
+                    try:
+                        os.rmdir(part, dir_fd=folder)
+                    except OSError:
+                        break
         except FileNotFoundError:
             continue
-        except OSError as exc:
-            log.warning("Cannot delete old backup %s: %s", printable(path), exc)
+        except (OSError, ValueError) as exc:
+            log.warning("Cannot delete old backup %s: %s", printable(relative), exc)
             continue
         database.forget_backup(row)
+        log.info("Deleted backup %s", printable(relative))
         count += 1
         freed += row["size"]
-        for folder in path.parents:
-            if folder == config.backup_dir:
-                break
-            try:
-                folder.rmdir()
-            except OSError:  # not empty
-                break
     if count:
         log.info("Deleted %d backup(s) older than %d days, freeing %s",
                  count, config.backup_keep_days, megabytes(freed))
@@ -422,6 +501,7 @@ def process_comic(path, stat, config, pool, database):
     """Convert one comic. Returns (status, size_after, note)."""
     # A dry run never writes to the comics folder, so it can be mounted read-only.
     temp_dir = config.data if config.dry_run else path.parent
+    require_space(temp_dir, stat.st_size, config)
     fd, temp_name = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix=".tmp", dir=temp_dir)
     os.close(fd)
     temp = Path(temp_name)
@@ -460,21 +540,29 @@ def process_comic(path, stat, config, pool, database):
 # ---------------------------------------------------------------- scanning
 
 
-def find_comics(root):
+def find_comics(root, excluded=()):
     """List every .cbz below root, ignoring hidden files, folders and links."""
     def on_error(exc):
         log.warning("Cannot read folder: %s", exc)
 
     for folder, subfolders, files in os.walk(root, onerror=on_error):
+        try:
+            current = os.stat(folder)
+        except OSError as exc:
+            on_error(exc)
+            subfolders.clear()
+            continue
+        if MARKERS.intersection(files) or any(os.path.samestat(current, item) for item in excluded):
+            log.warning("Skipping managed folder %s", folder)
+            subfolders.clear()
+            continue
         subfolders[:] = sorted(
             d for d in subfolders if not d.startswith((".", "@", "#")))
         for name in sorted(files):
             path = Path(folder, name)
-            if name.startswith(TEMP_PREFIX):
-                yield path, True
-            elif (name.lower().endswith(".cbz") and not name.startswith(".")
-                  and not path.is_symlink()):
-                yield path, False
+            if (name.lower().endswith(".cbz") and not name.startswith(".")
+                    and not path.is_symlink()):
+                yield path
 
 
 def megabytes(size):
@@ -485,11 +573,8 @@ def scan(config, database):
     log.info("Scan started%s", " (dry run, nothing will be replaced)" if config.dry_run else "")
     totals, before, after = Counter(), 0, 0
     with ThreadPoolExecutor(config.workers) as pool:
-        for path, is_leftover in list(find_comics(config.comics)):
-            if is_leftover:  # from a crash; the lock means no one else is using it
-                if not config.dry_run:
-                    path.unlink(missing_ok=True)
-                continue
+        excluded = [p.stat() for p in (config.data, config.backup_dir) if p.is_dir()]
+        for path in find_comics(config.comics, excluded):
             name = printable(path.relative_to(config.comics))
             try:
                 stat = path.stat()
@@ -616,9 +701,21 @@ def check_folders(config):
     require(config.comics, "comics", os.R_OK | os.X_OK if config.dry_run else write)
     if config.backup and not config.dry_run:
         require(config.backup_dir, "backup", write)
-        comics, backup = config.comics.resolve(), config.backup_dir.resolve()
-        if backup == comics or comics in backup.parents:
-            sys.exit("The backup folder must be outside the comics folder.")
+    if any((config.comics / marker).exists() for marker in MARKERS):
+        sys.exit("Comics folder contains a data or backup marker")
+    roots = [config.comics, config.data]
+    if config.backup or config.backup_keep_days:
+        if config.backup_keep_days and not config.dry_run:
+            require(config.backup_dir, "backup", write)
+        if config.backup_dir.exists():
+            roots.append(config.backup_dir)
+    for i, root in enumerate(roots):
+        if root.is_symlink():
+            sys.exit(f"Refusing symbolic link root: {root}")
+        for other in roots[:i]:
+            if (root.samefile(other) or root.resolve() in other.resolve().parents
+                    or other.resolve() in root.resolve().parents):
+                sys.exit(f"Folders must be separate: {root} and {other}")
 
 
 def main(args):
@@ -630,6 +727,12 @@ def main(args):
         config.schedule = args[0]
     kind, value = parse_schedule(config.schedule)
     check_folders(config)
+    for root, role in ((config.data, "data"), (config.backup_dir, "backup")):
+        if role == "backup" and (config.dry_run or not config.backup):
+            continue
+        marker = root / (TEMP_PREFIX + role)
+        if not marker.exists():
+            marker.touch(exist_ok=False)
     set_up_logging(config.log_dir)
 
     lock = open(config.data / "lock", "w")
@@ -640,9 +743,6 @@ def main(args):
 
     # `docker stop` sends SIGTERM; exiting this way cleans up temporary files.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    for leftover in config.data.glob(TEMP_PREFIX + "*.tmp"):
-        leftover.unlink()
-
     database = Database(config.data / "processed.db")
     while True:
         delete_old_logs(config)

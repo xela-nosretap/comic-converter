@@ -89,3 +89,38 @@ a git tag and an image tag, so you can go back to an earlier build by adding, fo
 example, `IMAGE=ghcr.io/xela-nosretap/comic-converter:2026.12.29.1` to `.env`.
 
     pip install -r requirements.txt pytest && pytest
+
+## Storage safeguards
+
+Use three separate host directories. Check their real paths on OpenMediaVault
+before starting Docker. Bind mounts can hide nesting from the container.
+The converter rejects visible overlap and skips managed subdirectories by
+filesystem identity or a hidden .comic-converter-data or .comic-converter-backup
+marker. Keep the markers in place.
+
+New backups are read back and checked against the original using SHA-256 before
+replacement. Expiry checks the stored checksum again and skips changed files,
+links and **all backups created before checksum tracking**. Review those older
+backups manually. The backup filesystem must support hard links within one
+directory. If creating or verifying a backup fails, the original stays in place.
+Backup files are private to the container user by default.
+
+The converter removes its own working files on normal exit. After a hard kill,
+inspect any leftover .comic-converter-*.tmp files manually with the service
+stopped. Matching a filename alone never authorises removal.
+
+| Compose setting | Default | Purpose |
+| --- | ---: | --- |
+| MAX_PAGE_SIZE_MB | 100 | Maximum uncompressed size of any ZIP entry in MiB |
+| MAX_IMAGE_PIXELS | 80000000 | Maximum pixels per page selected for encoding |
+| MAX_ARCHIVE_SIZE_MB | 2048 | Combined uncompressed size in MiB |
+| MAX_ARCHIVE_ENTRIES | 5000 | Maximum entries per comic |
+| MIN_FREE_SPACE_GB | 10 | Reserve in GiB on the working and backup disks |
+| mem_limit | 2g | Docker memory ceiling for the container |
+
+Over-limit archives stay unchanged and are logged as failures. Low space stops
+the scan until the next scheduled run. A dry run needs workspace on the data
+disk. Set MIN_FREE_SPACE_GB to 0 to disable the extra reserve. Space checks
+are estimates and cannot reserve space against other writers. Large pages and
+high worker counts can still hit the container memory ceiling. Existing installs
+need to add mem_limit under the Compose service to enable that ceiling.

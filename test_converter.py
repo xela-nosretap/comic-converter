@@ -42,7 +42,7 @@ def names(path):
 @pytest.fixture
 def env(tmp_path):
     config = Config(tmp_path / "comics", tmp_path / "data", tmp_path / "backup",
-                    min_age=0, dry_run=False)
+                    min_age=0, dry_run=False, min_free_space_gb=0)
     for folder in (config.comics, config.data, config.backup_dir):
         folder.mkdir()
     return config, Database(config.data / "processed.db")
@@ -249,7 +249,7 @@ def test_only_our_own_backups_are_deleted(env):
     assert sorted(os.listdir(config.backup_dir / "a")) == ["changed.cbz", "mine.cbz"]
 
 
-def test_backups_from_before_the_upgrade_are_included(env):
+def test_unverified_pre_upgrade_backups_are_retained(env):
     config, db = env
     config.backup_keep_days = 30
     make_cbz(config.comics / "a" / "x.cbz", [("1.jpg", picture())])
@@ -258,7 +258,7 @@ def test_backups_from_before_the_upgrade_are_included(env):
     db.db.execute("UPDATE files SET processed_at = '2026-01-01T02:00:00'")
     db.db.commit()
     converter.delete_old_backups(config, Database(config.data / "processed.db"))
-    assert not (config.backup_dir / "a").exists()
+    assert (config.backup_dir / "a/x.cbz").exists()
 
 
 def test_pages_stay_in_order_with_many_workers(env):
@@ -335,3 +335,122 @@ def test_schedule():
     now = datetime(2026, 12, 31, 2, 0)
     assert converter.next_daily_run(now, 2, 0) == datetime(2027, 1, 1, 2, 0)
     assert converter.next_daily_run(now, 3, 0) == datetime(2026, 12, 31, 3, 0)
+
+
+def test_migrate_legacy_backup_table(env):
+    cfg, db = env
+    db.db.execute("ALTER TABLE backups DROP COLUMN sha256")
+    db.db.execute("INSERT INTO backups VALUES (?, 3, 0)", (b"x.cbz",))
+    db.db.commit()
+    old = cfg.backup_dir / "x.cbz"
+    old.write_bytes(b"old")
+    cfg.backup_keep_days = 1
+    upgraded = Database(cfg.data / "processed.db")
+    converter.delete_old_backups(cfg, upgraded)
+    assert old.read_bytes() == b"old"
+    assert upgraded.db.execute("SELECT sha256 FROM backups").fetchone()[0] is None
+
+
+def test_changed_backup_same_size(env):
+    cfg, db = env
+    make_cbz(cfg.comics / "x.cbz", [("1.jpg", picture())])
+    scan(cfg, db)
+    backup = cfg.backup_dir / "x.cbz"
+    replacement = b"A" * backup.stat().st_size
+    backup.write_bytes(replacement)
+    age_backups(db, 2)
+    cfg.backup_keep_days = 1
+    converter.delete_old_backups(cfg, db)
+    assert backup.read_bytes() == replacement
+
+
+def test_redirected_backup_directory(env, tmp_path):
+    cfg, db = env
+    make_cbz(cfg.comics / "a/x.cbz", [("1.jpg", picture())])
+    scan(cfg, db)
+    folder = cfg.backup_dir / "a"
+    outside = tmp_path / "outside"
+    folder.rename(outside)
+    folder.symlink_to(outside)
+    age_backups(db, 2)
+    cfg.backup_keep_days = 1
+    converter.delete_old_backups(cfg, db)
+    assert (outside / "x.cbz").exists()
+    comic = cfg.comics / "a/y.cbz"
+    make_cbz(comic, [("1.jpg", picture())])
+    scan(cfg, db)
+    assert names(comic) == ["1.jpg"]
+    assert not (outside / "y.cbz").exists()
+
+
+def test_unowned_files_survive_cleanup(env):
+    cfg, db = env
+    for suffix in ("cbr", "tmp"):
+        path = cfg.comics / f".comic-converter-personal.{suffix}"
+        path.write_bytes(b"mine")
+        scan(cfg, db)
+        assert path.read_bytes() == b"mine"
+
+
+def test_png_colour_key():
+    png = io.BytesIO()
+    Image.new("RGB", (300, 300), "red").save(png, "PNG", transparency=(255, 0, 0))
+    result, _, _ = convert_page(png.getvalue(), 85)
+    with Image.open(io.BytesIO(result)) as page:
+        assert page.convert("RGBA").getpixel((0, 0))[3] == 0
+
+
+@pytest.mark.parametrize("setting", ["max_archive_entries", "max_archive_size_mb",
+                                     "max_page_size_mb", "max_image_pixels"])
+def test_resource_limits(env, setting):
+    cfg, db = env
+    setattr(cfg, setting, 1)
+    comic = cfg.comics / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture()), ("extra", bytes(1024**2 + 1))])
+    before = comic.read_bytes()
+    scan(cfg, db)
+    assert comic.read_bytes() == before
+    assert setting.upper() in db.get("x.cbz")["note"]
+
+
+@pytest.mark.parametrize("disk", ["comics", "backup_dir"])
+def test_space_reserve(env, monkeypatch, disk):
+    cfg, db = env
+    cfg.min_free_space_gb = 1
+    comic = cfg.comics / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture())])
+    usage = converter.shutil.disk_usage(cfg.data)
+    monkeypatch.setattr(converter.shutil, "disk_usage", lambda p: usage._replace(
+        free=1024**3 if p == getattr(cfg, disk) else 2 * 1024**3))
+    assert not scan(cfg, db)
+    assert names(comic) == ["1.jpg"]
+    assert db.get("x.cbz") is None
+
+
+@pytest.mark.parametrize("field", ["data", "backup_dir"])
+def test_nested_roots(env, field):
+    cfg, _ = env
+    setattr(cfg, field, cfg.comics / "nested")
+    getattr(cfg, field).mkdir()
+    with pytest.raises(SystemExit, match="separate"):
+        converter.check_folders(cfg)
+
+
+def test_managed_subtree_is_skipped(env):
+    cfg, db = env
+    comic = cfg.comics / "old-backup/x.cbz"
+    make_cbz(comic, [("1.jpg", picture())])
+    (comic.parent / ".comic-converter-backup").touch()
+    scan(cfg, db)
+    assert names(comic) == ["1.jpg"]
+
+
+def test_failed_backup_verification(env, monkeypatch):
+    cfg, db = env
+    comic = cfg.comics / "x.cbz"
+    make_cbz(comic, [("1.jpg", picture())])
+    monkeypatch.setattr(converter.hashlib, "file_digest", lambda *_: converter.hashlib.sha256())
+    scan(cfg, db)
+    assert names(comic) == ["1.jpg"]
+    assert not list(cfg.backup_dir.iterdir())
+    assert "verification failed" in db.get("x.cbz")["note"]
